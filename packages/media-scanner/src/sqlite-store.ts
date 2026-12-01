@@ -224,6 +224,35 @@ export class MediaSqliteStore {
     tx();
   }
 
+  pruneMissingAssets(scanRoot: string, discoveredFilePaths: Set<string>): number {
+    const resolvedScanRoot = path.resolve(scanRoot);
+    const existingAssets = this.db
+      .prepare('SELECT id, file_path FROM assets WHERE scan_root = ?')
+      .all(resolvedScanRoot) as Array<{ id: string; file_path: string }>;
+
+    const staleAssets = existingAssets.filter((a) => !discoveredFilePaths.has(a.file_path));
+    if (staleAssets.length === 0) {
+      return 0;
+    }
+
+    const selectShotsStmt = this.db.prepare('SELECT id FROM shots WHERE asset_id = ?');
+    const deleteFtsStmt = this.db.prepare('DELETE FROM shots_fts WHERE shot_id = ?');
+    const deleteAssetStmt = this.db.prepare('DELETE FROM assets WHERE id = ?');
+
+    const tx = this.db.transaction(() => {
+      for (const asset of staleAssets) {
+        const shotRows = selectShotsStmt.all(asset.id) as Array<{ id: string }>;
+        for (const shot of shotRows) {
+          deleteFtsStmt.run(shot.id);
+        }
+        deleteAssetStmt.run(asset.id);
+      }
+    });
+
+    tx();
+    return staleAssets.length;
+  }
+
   private hydrateAsset(row: Record<string, unknown>): MediaAsset {
     return MediaAssetSchema.parse({
       id: row.id,

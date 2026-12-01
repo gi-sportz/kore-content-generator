@@ -224,6 +224,16 @@ export class DirectorAgent {
       if (toolName === 'fetch_page') {
         const url = String(args.url ?? '');
         const page = await this.webSearch.fetchPage(url, 4000);
+        if (!page.error && page.text.length > 0) {
+          if (!collectedCitations.some((c) => c.url === url)) {
+            collectedCitations.push({
+              title: page.title.trim() || url,
+              url,
+              snippet: page.text.slice(0, 240),
+              retrievedAt: new Date().toISOString(),
+            });
+          }
+        }
         return JSON.stringify(page);
       }
 
@@ -237,22 +247,26 @@ export class DirectorAgent {
     request: DirectorPlanRequest,
     onStep?: (event: DirectorStepEvent) => void
   ): Promise<TimelinePlan> {
-    const mode: EngineMode = request.mode ?? 'hype_reel';
-    const aspectRatio: AspectRatio = request.aspectRatio ?? '9:16';
+    const matchedSuggestion = request.suggestionId
+      ? (this.store
+          .listSuggestions(request.scanRoot)
+          .find((s) => s.id === request.suggestionId) ??
+        (request.scanRoot
+          ? this.store.listSuggestions().find((s) => s.id === request.suggestionId)
+          : undefined))
+      : undefined;
+
+    const mode: EngineMode = request.mode ?? matchedSuggestion?.mode ?? 'hype_reel';
+    const aspectRatio: AspectRatio =
+      request.aspectRatio ?? matchedSuggestion?.recommendedAspectRatio ?? '9:16';
     const { width, height } = dimensionsForAspectRatio(aspectRatio);
-    const targetSec = request.targetDurationSec ?? 20;
+    const targetSec = request.targetDurationSec ?? matchedSuggestion?.targetDurationSec ?? 20;
     const fps = 30 as const;
     const planId = `plan_${randomUUID().slice(0, 8)}`;
 
-    let suggestionContext = '';
-    if (request.suggestionId) {
-      const matched = this.store
-        .listSuggestions(request.scanRoot)
-        .find((s) => s.id === request.suggestionId);
-      if (matched) {
-        suggestionContext = `\nSelected Suggestion Card: ${JSON.stringify(matched)}`;
-      }
-    }
+    const suggestionContext = matchedSuggestion
+      ? `\nSelected Suggestion Card: ${JSON.stringify(matchedSuggestion)}`
+      : '';
 
     const systemPrompt = [
       'You are the Kore AI Video Director Brain driving a Remotion composition engine.',
@@ -373,8 +387,38 @@ export class DirectorAgent {
         headingFont: 'Inter',
         bodyFont: 'Inter',
       };
-      if (!Array.isArray(obj.citations) || obj.citations.length === 0) {
-        obj.citations = collectedCitations;
+      if (collectedCitations.length === 0) {
+        obj.citations = [];
+      } else {
+        const verifiedByUrl = new Map(collectedCitations.map((c) => [c.url, c]));
+        const rawCitations = Array.isArray(obj.citations) ? obj.citations : [];
+        const filtered: Citation[] = [];
+        const seenUrls = new Set<string>();
+
+        for (const item of rawCitations) {
+          if (item && typeof item === 'object' && !Array.isArray(item)) {
+            const rec = item as Record<string, unknown>;
+            const url = typeof rec.url === 'string' ? rec.url : '';
+            const verified = verifiedByUrl.get(url);
+            if (verified && !seenUrls.has(url)) {
+              seenUrls.add(url);
+              filtered.push({
+                title:
+                  typeof rec.title === 'string' && rec.title.trim().length > 0
+                    ? rec.title
+                    : verified.title,
+                url: verified.url,
+                snippet: typeof rec.snippet === 'string' ? rec.snippet : verified.snippet,
+                retrievedAt:
+                  typeof rec.retrievedAt === 'string' && rec.retrievedAt.trim().length > 0
+                    ? rec.retrievedAt
+                    : verified.retrievedAt,
+              });
+            }
+          }
+        }
+
+        obj.citations = filtered.length > 0 ? filtered : [...collectedCitations];
       }
       return obj;
     };

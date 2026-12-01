@@ -5,6 +5,7 @@ import { Readable } from 'node:stream';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { streamSSE } from 'hono/streaming';
+import { z } from 'zod';
 import {
   AspectRatioSchema,
   EngineModeSchema,
@@ -15,6 +16,33 @@ import {
 } from '@kore/contracts';
 import { ensureMediaBinaries } from '@kore/media-scanner';
 import type { StudioRuntime } from './runtime.js';
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+function resolveAllowedCorsOrigin(origin: string): string | undefined | null {
+  if (!origin) {
+    return undefined;
+  }
+
+  const configuredExtras = (process.env.KORE_CORS_ORIGINS ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (configuredExtras.includes(origin)) {
+    return origin;
+  }
+
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol === 'http:' && parsed.origin === origin && LOOPBACK_HOSTS.has(parsed.hostname)) {
+      return origin;
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
 
 function mimeTypeForPath(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
@@ -115,7 +143,12 @@ async function serveFileWithRange(filePath: string, rangeHeader?: string): Promi
 
 export function createServerApp(runtime: StudioRuntime): Hono {
   const app = new Hono();
-  app.use('*', cors());
+  app.use(
+    '*',
+    cors({
+      origin: (origin) => resolveAllowedCorsOrigin(origin),
+    })
+  );
 
   app.onError((err, c) => {
     if (err.name === 'ZodError' || err instanceof SyntaxError) {
@@ -161,10 +194,32 @@ export function createServerApp(runtime: StudioRuntime): Hono {
     if (body.director) {
       patch.director = RoleTargetSchema.parse(body.director);
     }
-    if (typeof body.lmStudioBaseUrl === 'string') {
-      patch.lmStudioBaseUrl = ModelRoleConfigSchema.shape.lmStudioBaseUrl.parse(
-        body.lmStudioBaseUrl
-      );
+    if (body.lmStudioBaseUrl !== undefined) {
+      const normalizedUrl = ModelRoleConfigSchema.shape.lmStudioBaseUrl
+        .parse(body.lmStudioBaseUrl)
+        .replace(/\/+$/, '');
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(normalizedUrl);
+      } catch {
+        return c.json({ error: 'Invalid lmStudioBaseUrl' }, 400);
+      }
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        return c.json({ error: 'lmStudioBaseUrl must use http: or https:' }, 400);
+      }
+      if (
+        !LOOPBACK_HOSTS.has(parsedUrl.hostname) &&
+        process.env.KORE_ALLOW_REMOTE_LMSTUDIO !== 'true'
+      ) {
+        return c.json(
+          {
+            error:
+              'lmStudioBaseUrl must target a loopback host (localhost, 127.0.0.1, [::1]) unless KORE_ALLOW_REMOTE_LMSTUDIO=true',
+          },
+          400
+        );
+      }
+      patch.lmStudioBaseUrl = normalizedUrl;
     }
     const updated = runtime.registry.updateRoles(patch);
     runtime.persistRoles(updated);
@@ -176,7 +231,7 @@ export function createServerApp(runtime: StudioRuntime): Hono {
       folderPath?: string;
       skipVision?: boolean;
       forceRescan?: boolean;
-      concurrency?: number;
+      concurrency?: unknown;
       stream?: boolean;
     };
 
@@ -184,6 +239,7 @@ export function createServerApp(runtime: StudioRuntime): Hono {
       return c.json({ error: 'folderPath is required' }, 400);
     }
     const folderPath = body.folderPath;
+    const concurrency = z.number().int().min(1).max(16).optional().parse(body.concurrency);
 
     await runtime.registry.discoverModels();
     const vision = body.skipVision ? undefined : runtime.registry.createVisionAnalyzer();
@@ -197,7 +253,7 @@ export function createServerApp(runtime: StudioRuntime): Hono {
             vision,
             embeddings,
             forceRescan: body.forceRescan,
-            concurrency: body.concurrency,
+            concurrency,
             onProgress: (ev) => {
               writeChain = writeChain.then(() =>
                 stream.writeSSE({ event: 'progress', data: JSON.stringify(ev) })
@@ -220,7 +276,7 @@ export function createServerApp(runtime: StudioRuntime): Hono {
       vision,
       embeddings,
       forceRescan: body.forceRescan,
-      concurrency: body.concurrency,
+      concurrency,
     });
     return c.json(summary);
   });
@@ -250,17 +306,33 @@ export function createServerApp(runtime: StudioRuntime): Hono {
   app.get('/api/shots/search', async (c) => {
     const queryText = c.req.query('q');
     const kindParam = c.req.query('kind');
-    const embGen = runtime.registry.createEmbeddingGenerator();
-    const queryEmbedding = queryText ? await embGen.embed(queryText) : undefined;
+    const minActionParam = c.req.query('minAction');
+    const limitParam = c.req.query('limit');
+
+    const kind = kindParam !== undefined ? MediaKindSchema.parse(kindParam) : undefined;
+    const minActionScore = z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(10)
+      .optional()
+      .parse(minActionParam);
+    const limit = z.coerce.number().int().min(1).max(200).optional().parse(limitParam) ?? 25;
+
+    const trimmedQuery = queryText?.trim();
+    const queryEmbedding = trimmedQuery
+      ? await runtime.registry.createEmbeddingGenerator().embed(trimmedQuery)
+      : undefined;
+
     const results = runtime.store.searchShots({
       scanRoot: c.req.query('scanRoot'),
-      queryText,
+      queryText: trimmedQuery || undefined,
       queryEmbedding,
       teamName: c.req.query('team'),
       gear: c.req.query('gear'),
-      kind: kindParam ? MediaKindSchema.parse(kindParam) : undefined,
-      minActionScore: c.req.query('minAction') ? Number(c.req.query('minAction')) : undefined,
-      limit: c.req.query('limit') ? Number(c.req.query('limit')) : 25,
+      kind,
+      minActionScore,
+      limit,
     });
     return c.json({ results });
   });

@@ -332,4 +332,128 @@ describe('@kore/server HTTP API & Range media streaming', () => {
     expect(scanSseText).toContain('event: progress');
     expect(scanSseText).toContain('event: done');
   });
+
+  it('enforces loopback CORS, guards remote lmStudioBaseUrl, and validates scan/search numeric params before embedding', async () => {
+    const prevCors = process.env.KORE_CORS_ORIGINS;
+    const prevRemoteLm = process.env.KORE_ALLOW_REMOTE_LMSTUDIO;
+    const app = createServerApp(runtime);
+
+    try {
+      delete process.env.KORE_CORS_ORIGINS;
+      delete process.env.KORE_ALLOW_REMOTE_LMSTUDIO;
+
+      // 1. Empty origin (CLI / same-origin) succeeds without wildcard CORS header
+      const cliRes = await app.request('/api/assets');
+      expect(cliRes.status).toBe(200);
+      expect(cliRes.headers.get('Access-Control-Allow-Origin')).toBeNull();
+
+      // 2. Loopback origins on any port are allowed
+      for (const origin of [
+        'http://localhost:5173',
+        'http://127.0.0.1:4310',
+        'http://[::1]:3000',
+      ]) {
+        const loopRes = await app.request('/api/assets', {
+          headers: { Origin: origin },
+        });
+        expect(loopRes.status).toBe(200);
+        expect(loopRes.headers.get('Access-Control-Allow-Origin')).toBe(origin);
+      }
+
+      // 3. External origin is rejected (null -> no Access-Control-Allow-Origin header)
+      const evilRes = await app.request('/api/assets', {
+        headers: { Origin: 'https://evil.example.com' },
+      });
+      expect(evilRes.headers.get('Access-Control-Allow-Origin')).toBeNull();
+
+      // 4. Comma-separated KORE_CORS_ORIGINS allowlist
+      process.env.KORE_CORS_ORIGINS = 'https://studio.kore.local, https://preview.kore.local';
+      const customOriginRes = await app.request('/api/assets', {
+        headers: { Origin: 'https://preview.kore.local' },
+      });
+      expect(customOriginRes.headers.get('Access-Control-Allow-Origin')).toBe(
+        'https://preview.kore.local'
+      );
+
+      // 5. PUT /api/models/roles strips trailing slashes and blocks non-loopback lmStudioBaseUrl unless opted in
+      const loopUrlRes = await app.request('/api/models/roles', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lmStudioBaseUrl: 'http://127.0.0.1:1234/v1///' }),
+      });
+      expect(loopUrlRes.status).toBe(200);
+      const loopUrlBody = (await loopUrlRes.json()) as { roles: { lmStudioBaseUrl: string } };
+      expect(loopUrlBody.roles.lmStudioBaseUrl).toBe('http://127.0.0.1:1234/v1');
+
+      const remoteBlockedRes = await app.request('/api/models/roles', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lmStudioBaseUrl: 'http://192.168.1.50:1234/v1/' }),
+      });
+      expect(remoteBlockedRes.status).toBe(400);
+
+      process.env.KORE_ALLOW_REMOTE_LMSTUDIO = 'true';
+      const remoteAllowedRes = await app.request('/api/models/roles', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lmStudioBaseUrl: 'https://lmstudio.internal.example/v1/' }),
+      });
+      expect(remoteAllowedRes.status).toBe(200);
+      const remoteAllowedBody = (await remoteAllowedRes.json()) as {
+        roles: { lmStudioBaseUrl: string };
+      };
+      expect(remoteAllowedBody.roles.lmStudioBaseUrl).toBe('https://lmstudio.internal.example/v1');
+
+      // 6. POST /api/scan validates concurrency bounds (1..16 int)
+      for (const badConcurrency of [0, -2, 17, 2.5, '4']) {
+        const badScanRes = await app.request('/api/scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            folderPath: tempDir,
+            skipVision: true,
+            concurrency: badConcurrency,
+          }),
+        });
+        expect(badScanRes.status).toBe(400);
+      }
+
+      // 7. GET /api/shots/search validates kind/minAction/limit BEFORE calling embed() and skips embed on blank q
+      let embedCalls = 0;
+      runtime.registry.createEmbeddingGenerator = () => ({
+        embed: async (text: string) => {
+          embedCalls += 1;
+          return deterministicFallbackEmbedding(text);
+        },
+      });
+
+      for (const badQuery of [
+        '/api/shots/search?q=Heat&kind=audio',
+        '/api/shots/search?q=Heat&minAction=0',
+        '/api/shots/search?q=Heat&minAction=11',
+        '/api/shots/search?q=Heat&minAction=abc',
+        '/api/shots/search?q=Heat&limit=0',
+        '/api/shots/search?q=Heat&limit=201',
+      ]) {
+        const badSearchRes = await app.request(badQuery);
+        expect(badSearchRes.status).toBe(400);
+      }
+      expect(embedCalls).toBe(0);
+
+      const blankQueryRes = await app.request('/api/shots/search?q=%20%20%20&minAction=8&limit=10');
+      expect(blankQueryRes.status).toBe(200);
+      expect(embedCalls).toBe(0);
+    } finally {
+      if (prevCors === undefined) {
+        delete process.env.KORE_CORS_ORIGINS;
+      } else {
+        process.env.KORE_CORS_ORIGINS = prevCors;
+      }
+      if (prevRemoteLm === undefined) {
+        delete process.env.KORE_ALLOW_REMOTE_LMSTUDIO;
+      } else {
+        process.env.KORE_ALLOW_REMOTE_LMSTUDIO = prevRemoteLm;
+      }
+    }
+  });
 });

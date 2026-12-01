@@ -221,4 +221,138 @@ describe('json-resilience & ModelRegistry', () => {
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('enforces eager vision preflight, missing LM Studio model check, cold-load warmup serialization, and per-role bootstrap', async () => {
+    const mockDiscoveryFetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        data: [
+          { id: 'qwen/qwen2.5-vl-7b' },
+          { id: 'text-embedding-nomic-embed-text-v1.5' },
+          { id: 'qwen/qwen3-32b' },
+        ],
+      }),
+    })) as unknown as typeof fetch;
+
+    // 1. Partial initialRoles only locks director; vision & embeddings auto-bootstrap, and trailing slashes are stripped
+    const partialRegistry = new ModelRegistry({
+      env: {},
+      fetchImpl: mockDiscoveryFetch,
+      initialRoles: {
+        lmStudioBaseUrl: 'http://127.0.0.1:1234/v1///',
+        director: { provider: 'openai', modelId: 'gpt-4.1', temperature: 0.4 },
+      },
+    });
+    expect(partialRegistry.getRoles().lmStudioBaseUrl).toBe('http://127.0.0.1:1234/v1');
+
+    await partialRegistry.discoverModels();
+    expect(partialRegistry.getRoles().director.modelId).toBe('gpt-4.1');
+    expect(partialRegistry.getRoles().vision.modelId).toBe('qwen/qwen2.5-vl-7b');
+    expect(partialRegistry.getRoles().embeddings.modelId).toBe(
+      'text-embedding-nomic-embed-text-v1.5'
+    );
+
+    // 2. Eager preflight throws in createVisionAnalyzer() if LM Studio model is missing from discovered models
+    partialRegistry.updateRoles({
+      lmStudioBaseUrl: 'http://127.0.0.1:1234/v1/',
+      vision: { provider: 'lmstudio', modelId: 'nonexistent/missing-vl' },
+    });
+    expect(partialRegistry.getRoles().lmStudioBaseUrl).toBe('http://127.0.0.1:1234/v1');
+    expect(() => partialRegistry.createVisionAnalyzer()).toThrow(
+      /was not found in discovered LM Studio models.*lmstudio:qwen\/qwen2\.5-vl-7b/
+    );
+
+    // Also throws eagerly when model lacks vision capability
+    partialRegistry.updateRoles({
+      vision: { provider: 'lmstudio', modelId: 'qwen/qwen3-32b' },
+    });
+    expect(() => partialRegistry.createVisionAnalyzer()).toThrow(
+      /does not appear to support image inputs/
+    );
+
+    // 3. Cold-load warmup gate serializes first LM Studio vision call before running remaining calls concurrently
+    let inFlight = 0;
+    let maxInFlightDuringFirst = 0;
+    let maxInFlightAfterWarmup = 0;
+    let completedCalls = 0;
+
+    const server = createServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url?.endsWith('/chat/completions')) {
+        inFlight += 1;
+        if (completedCalls === 0) {
+          maxInFlightDuringFirst = Math.max(maxInFlightDuringFirst, inFlight);
+        } else {
+          maxInFlightAfterWarmup = Math.max(maxInFlightAfterWarmup, inFlight);
+        }
+        setTimeout(() => {
+          inFlight -= 1;
+          completedCalls += 1;
+          res.end(
+            JSON.stringify({
+              id: `chatcmpl-${completedCalls}`,
+              object: 'chat.completion',
+              created: 1700000000,
+              model: 'qwen/qwen2.5-vl-7b',
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: 'assistant',
+                    content: JSON.stringify({
+                      caption: 'Warmup gated shot',
+                      teamName: 'Houston Heat',
+                      subjects: ['player'],
+                      detectedGear: ['JT Proflex'],
+                      shotFraming: 'medium',
+                      actionScore: 8,
+                      dominantColors: ['#FF0000'],
+                      qualityFlags: ['sharp'],
+                    }),
+                  },
+                  finish_reason: 'stop',
+                },
+              ],
+              usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
+            })
+          );
+        }, 35);
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const tempDir = await mkdtemp(join(tmpdir(), 'kore-warmup-test-'));
+
+    try {
+      const kfPath = join(tempDir, 'kf.jpg');
+      await writeFile(kfPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+
+      const warmupRegistry = new ModelRegistry({
+        env: {},
+        initialRoles: {
+          lmStudioBaseUrl: `http://127.0.0.1:${port}/v1/`,
+          vision: { provider: 'lmstudio', modelId: 'qwen/qwen2.5-vl-7b' },
+        },
+      });
+
+      const vision = warmupRegistry.createVisionAnalyzer();
+      const results = await Promise.all([
+        vision.analyzeShot({ keyframePath: kfPath, relativePath: 'a.jpg', folderTags: [] }),
+        vision.analyzeShot({ keyframePath: kfPath, relativePath: 'b.jpg', folderTags: [] }),
+        vision.analyzeShot({ keyframePath: kfPath, relativePath: 'c.jpg', folderTags: [] }),
+      ]);
+
+      expect(results).toHaveLength(3);
+      expect(maxInFlightDuringFirst).toBe(1);
+      expect(maxInFlightAfterWarmup).toBe(2);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });

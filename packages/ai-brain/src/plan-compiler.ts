@@ -26,7 +26,12 @@ function createMediaTrackItem(
   if (asset.kind === 'video') {
     const desiredSec = durationInFrames / fps;
     const trimStartSec = shot.startSec;
-    const maxEnd = asset.durationSec > 0 ? asset.durationSec : shot.endSec;
+    const maxEnd =
+      shot.endSec > shot.startSec
+        ? Math.min(asset.durationSec > 0 ? asset.durationSec : shot.endSec, shot.endSec)
+        : asset.durationSec > 0
+          ? asset.durationSec
+          : shot.endSec;
     const trimEndSec = Math.min(maxEnd, Math.max(trimStartSec + 0.5, trimStartSec + desiredSec));
     const effectiveFrames = Math.max(
       1,
@@ -127,7 +132,7 @@ export function compileBlocksToTracks(
               kind: 'graphic_badge',
               variant: 'glass_card',
               primaryText: block.subtitle ?? block.badgeText ?? '',
-              secondaryText: block.badgeText,
+              secondaryText: block.subtitle ? block.badgeText : undefined,
               position: { xPct: 50, yPct: 60 },
             },
           });
@@ -250,20 +255,47 @@ export function compileBlocksToTracks(
 
       case 'team_spotlight': {
         const frames = Math.max(15, Math.round(block.durationSec * fps));
-        const mediaItem = createMediaTrackItem(
-          `m_${(itemSeq += 1)}`,
-          block.shotId,
-          cursorFrame,
-          frames,
-          fps,
-          'slide_up',
-          store
-        );
-        mediaItems.push(mediaItem);
+        const spotlightStartFrame = cursorFrame;
+
+        if (block.supportingShotIds.length > 0) {
+          const allShotIds = [block.shotId, ...block.supportingShotIds];
+          const count = allShotIds.length;
+          const baseFrames = Math.max(12, Math.floor(frames / count));
+          const remainder = frames >= count * 12 ? frames - baseFrames * count : 0;
+
+          for (let i = 0; i < count; i += 1) {
+            const sliceFrames = baseFrames + (i < remainder ? 1 : 0);
+            const mediaItem = createMediaTrackItem(
+              `m_${(itemSeq += 1)}`,
+              allShotIds[i]!,
+              cursorFrame,
+              sliceFrames,
+              fps,
+              i === 0 ? 'slide_up' : 'cut',
+              store
+            );
+            mediaItems.push(mediaItem);
+            cursorFrame += mediaItem.durationInFrames;
+          }
+        } else {
+          const mediaItem = createMediaTrackItem(
+            `m_${(itemSeq += 1)}`,
+            block.shotId,
+            cursorFrame,
+            frames,
+            fps,
+            'slide_up',
+            store
+          );
+          mediaItems.push(mediaItem);
+          cursorFrame += mediaItem.durationInFrames;
+        }
+
+        const spotlightDurationFrames = Math.max(1, cursorFrame - spotlightStartFrame);
         graphicItems.push({
           id: `g_${(itemSeq += 1)}`,
-          startFrame: cursorFrame,
-          durationInFrames: mediaItem.durationInFrames,
+          startFrame: spotlightStartFrame,
+          durationInFrames: spotlightDurationFrames,
           enterTransition: 'slide_left',
           exitTransition: 'crossfade',
           keyframes: [],
@@ -275,7 +307,6 @@ export function compileBlocksToTracks(
             position: { xPct: 50, yPct: 84 },
           },
         });
-        cursorFrame += mediaItem.durationInFrames;
         break;
       }
 
@@ -308,6 +339,22 @@ export function compileBlocksToTracks(
             position: { xPct: 50, yPct: 50 },
           },
         });
+        if (block.eventTag && block.eventTag.trim().length > 0) {
+          graphicItems.push({
+            id: `g_${(itemSeq += 1)}`,
+            startFrame: cursorFrame,
+            durationInFrames: mediaItem.durationInFrames,
+            enterTransition: 'crossfade',
+            exitTransition: 'none',
+            keyframes: [],
+            payload: {
+              kind: 'graphic_badge',
+              variant: 'glass_card',
+              primaryText: block.eventTag,
+              position: { xPct: 50, yPct: 72 },
+            },
+          });
+        }
         cursorFrame += mediaItem.durationInFrames;
         break;
       }
@@ -377,12 +424,14 @@ export function validateAndNormalizeTimelinePlan(
 
   const plan = parsed.data;
   const errors: string[] = [];
-  let maxEndFrame = plan.durationInFrames;
+  let preClampMaxEndFrame = 0;
+  let anyItemClamped = false;
 
   for (const track of plan.tracks) {
     for (const item of track.items) {
-      if (item.startFrame + item.durationInFrames > maxEndFrame) {
-        maxEndFrame = item.startFrame + item.durationInFrames;
+      const preClampItemEnd = item.startFrame + item.durationInFrames;
+      if (preClampItemEnd > preClampMaxEndFrame) {
+        preClampMaxEndFrame = preClampItemEnd;
       }
 
       const payload = item.payload;
@@ -433,8 +482,21 @@ export function validateAndNormalizeTimelinePlan(
           payload.trimEndSec = Math.min(payload.trimEndSec, asset.durationSec);
           const neededSourceSec = (item.durationInFrames / plan.fps) * payload.playbackRate;
           const availableSec = payload.trimEndSec - payload.trimStartSec;
-          if (neededSourceSec > availableSec + 0.25) {
-            item.durationInFrames = Math.max(1, Math.floor((availableSec / payload.playbackRate) * plan.fps));
+          if (neededSourceSec > availableSec + 0.5) {
+            errors.push(
+              `video_clip "${item.id}" requires ${neededSourceSec.toFixed(3)}s of source media at ${payload.playbackRate}x playback, exceeding trim window (${availableSec.toFixed(3)}s)`
+            );
+            break;
+          }
+          if (neededSourceSec > availableSec + 0.05) {
+            const clampedFrames = Math.max(
+              1,
+              Math.floor(((availableSec + 1e-9) / payload.playbackRate) * plan.fps)
+            );
+            if (clampedFrames < item.durationInFrames) {
+              item.durationInFrames = clampedFrames;
+              anyItemClamped = true;
+            }
           }
           break;
         }
@@ -487,7 +549,21 @@ export function validateAndNormalizeTimelinePlan(
     }
   }
 
-  plan.durationInFrames = maxEndFrame;
+  let actualMaxEndFrame = 0;
+  for (const track of plan.tracks) {
+    for (const item of track.items) {
+      const itemEnd = item.startFrame + item.durationInFrames;
+      if (itemEnd > actualMaxEndFrame) {
+        actualMaxEndFrame = itemEnd;
+      }
+    }
+  }
+
+  if (plan.durationInFrames < actualMaxEndFrame) {
+    plan.durationInFrames = actualMaxEndFrame;
+  } else if (anyItemClamped && actualMaxEndFrame > 0 && plan.durationInFrames <= preClampMaxEndFrame) {
+    plan.durationInFrames = actualMaxEndFrame;
+  }
 
   if (errors.length > 0) {
     return { valid: false, errors };

@@ -807,4 +807,321 @@ describe('PatternEngine, PlanCompiler & DirectorAgent', () => {
     expect(forcedAssistantMsg?.role).toBe('assistant');
     expect(forcedAssistantMsg?.content).toBe(brokenForcedReply);
   });
+
+  it('caps shot trims to shot.endSec, compiles supportingShotIds/eventTag/badgeText cleanly, and enforces Spec +0.05s & post-clamp maxEndFrame', () => {
+    // Add a second shot on asset_heat_vid [8..14] so we can verify shot boundary isolation & supportingShotIds
+    const existingAsset = store.getAssetById('asset_heat_vid')!;
+    const existingShots = store.listShotsForAsset('asset_heat_vid');
+    store.upsertAssetWithShots(
+      '/media/wc26',
+      existingAsset,
+      [
+        ...existingShots,
+        {
+          id: 'asset_heat_vid_s1',
+          assetId: 'asset_heat_vid',
+          shotIndex: 1,
+          startSec: 8,
+          endSec: 14,
+          durationSec: 6,
+          keyframePath: '/tmp/kf_s1.jpg',
+          analysis: existingShots[0]!.analysis,
+        },
+      ],
+      new Map(),
+      true
+    );
+
+    // 1. hero_intro without subtitle does not duplicate badgeText, and 12s block on 8s shot_s0 caps at shot.endSec (8s = 240f)
+    // 2. team_spotlight with supportingShotIds splits frames cleanly (>=12f each) and spans lower_third across full spotlight
+    // 3. outro_cta with eventTag emits glass_card badge at (50, 72)
+    const compiled = compileBlocksToTracks(
+      [
+        {
+          blockType: 'hero_intro',
+          shotId: 'asset_heat_vid_s0',
+          headline: 'SNAKE SIDE',
+          badgeText: 'PRO DIVISION',
+          durationSec: 12,
+        },
+        {
+          blockType: 'team_spotlight',
+          shotId: 'asset_heat_vid_s0',
+          supportingShotIds: ['asset_heat_vid_s1', 'asset_dynasty_img_s0'],
+          teamName: 'Houston Heat',
+          subtitle: 'Champions',
+          durationSec: 4,
+        },
+        {
+          blockType: 'outro_cta',
+          shotId: 'asset_dynasty_img_s0',
+          headline: 'KORE OUTDOOR',
+          ctaText: 'SHOP NOW',
+          eventTag: '#NXLWorldCup2026',
+          durationSec: 3,
+        },
+      ],
+      30,
+      store
+    );
+
+    const mediaItems = compiled.tracks.find((t) => t.trackType === 'video_or_photo')!.items;
+    const graphicItems = compiled.tracks.find((t) => t.trackType === 'overlay_graphic')!.items;
+
+    // hero_intro media capped at shot_s0 endSec = 8s (240 frames), NOT bleeding into 20s asset
+    expect(mediaItems[0]?.durationInFrames).toBe(240);
+    if (mediaItems[0]?.payload.kind === 'video_clip') {
+      expect(mediaItems[0].payload.trimStartSec).toBe(0);
+      expect(mediaItems[0].payload.trimEndSec).toBe(8);
+    }
+
+    // hero_intro badge has primaryText='PRO DIVISION' and secondaryText=undefined
+    if (graphicItems[0]?.payload.kind === 'graphic_badge') {
+      expect(graphicItems[0].payload.primaryText).toBe('PRO DIVISION');
+      expect(graphicItems[0].payload.secondaryText).toBeUndefined();
+    }
+
+    // team_spotlight produced 3 media cuts totaling 120 frames (40f each >= 12f), with lower_third spanning 120 frames
+    expect(mediaItems.slice(1, 4).map((m) => m.durationInFrames)).toEqual([40, 40, 40]);
+    const lowerThird = graphicItems.find(
+      (g) => g.payload.kind === 'graphic_badge' && g.payload.variant === 'lower_third'
+    );
+    expect(lowerThird?.startFrame).toBe(240);
+    expect(lowerThird?.durationInFrames).toBe(120);
+
+    // outro_cta eventTag glass_card badge
+    const eventBadge = graphicItems.find(
+      (g) =>
+        g.payload.kind === 'graphic_badge' &&
+        g.payload.variant === 'glass_card' &&
+        g.payload.primaryText === '#NXLWorldCup2026'
+    );
+    expect(eventBadge).toBeDefined();
+    if (eventBadge?.payload.kind === 'graphic_badge') {
+      expect(eventBadge.payload.position).toEqual({ xPct: 50, yPct: 72 });
+    }
+
+    // 4. Spec §5.4: neededSourceSec > availableSec + 0.5 fails validation for Director self-repair
+    const basePlan = {
+      id: 'plan_trim_rules',
+      title: 'Trim Rules',
+      createdAt: '2026-11-30T00:00:00.000Z',
+      mode: 'custom_creative' as const,
+      fps: 30 as const,
+      width: 1080,
+      height: 1920,
+      theme: {
+        primaryColor: '#FF3B30',
+        accentColor: '#FFD60A',
+        backgroundColor: '#09090B',
+        headingFont: 'Inter',
+        bodyFont: 'Inter',
+      },
+      directorNotes: '',
+      citations: [],
+      blocks: [],
+    };
+
+    const majorOverflow = validateAndNormalizeTimelinePlan(
+      {
+        ...basePlan,
+        durationInFrames: 180,
+        tracks: [
+          {
+            id: 't1',
+            trackType: 'video_or_photo',
+            items: [
+              {
+                id: 'vc_overflow',
+                startFrame: 0,
+                durationInFrames: 180, // 6s needed vs 2s available (> 2 + 0.5)
+                enterTransition: 'cut',
+                exitTransition: 'none',
+                keyframes: [],
+                payload: {
+                  kind: 'video_clip',
+                  assetId: 'asset_heat_vid',
+                  trimStartSec: 0,
+                  trimEndSec: 2,
+                  playbackRate: 1,
+                  volume: 1,
+                  fit: 'cover',
+                },
+              },
+            ],
+          },
+        ],
+      },
+      store
+    );
+    expect(majorOverflow.valid).toBe(false);
+
+    // 5. Minor rounding excess (availableSec + 0.05 < neededSourceSec <= availableSec + 0.5) clamps item AND shrinks plan.durationInFrames (zero trailing black frames)
+    const minorRounding = validateAndNormalizeTimelinePlan(
+      {
+        ...basePlan,
+        durationInFrames: 69,
+        tracks: [
+          {
+            id: 't1',
+            trackType: 'video_or_photo',
+            items: [
+              {
+                id: 'vc_rounding',
+                startFrame: 0,
+                durationInFrames: 69, // 2.3s needed vs 2.0s available
+                enterTransition: 'cut',
+                exitTransition: 'none',
+                keyframes: [],
+                payload: {
+                  kind: 'video_clip',
+                  assetId: 'asset_heat_vid',
+                  trimStartSec: 0,
+                  trimEndSec: 2,
+                  playbackRate: 1,
+                  volume: 1,
+                  fit: 'cover',
+                },
+              },
+            ],
+          },
+        ],
+      },
+      store
+    );
+    expect(minorRounding.valid).toBe(true);
+    if (minorRounding.valid) {
+      expect(minorRounding.plan.tracks[0]?.items[0]?.durationInFrames).toBe(60);
+      expect(minorRounding.plan.durationInFrames).toBe(60);
+    }
+  });
+
+  it('inherits suggestionId mode/aspectRatio/duration, collects fetch_page citations, and strips fabricated citations', async () => {
+    store.saveSuggestions('/media/wc26', [
+      {
+        id: 'sug_gear_16x9',
+        mode: 'gear_showcase',
+        title: 'JT Proflex Wide Showcase',
+        rationale: 'Highlight JT Proflex across pro teams',
+        recommendedAspectRatio: '16:9',
+        targetDurationSec: 12,
+        candidateShotIds: ['asset_heat_vid_s0'],
+        suggestedWebQueries: [],
+      },
+    ]);
+
+    const registry = new ModelRegistry({ env: {} });
+    const webSearch = new WebSearchService({
+      env: {},
+      fetchImpl: vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          '<html><head><title>JT Proflex Official Specs</title></head><body>Thermal lens tournament mask worn by Houston Heat.</body></html>',
+      })) as unknown as typeof fetch,
+    });
+
+    // Part A: Offline run (no web tools called) where LLM fabricates citations + inherits suggestion card defaults
+    let offlinePromptSeen = '';
+    const offlineAgent = new DirectorAgent({
+      store,
+      registry,
+      webSearch,
+      chatCompletionOverride: async (messages) => {
+        offlinePromptSeen = String(messages[0]?.content ?? '');
+        return JSON.stringify({
+          finalPlan: {
+            id: 'plan_offline_inherited',
+            title: 'Inherited Wide Gear Edit',
+            durationInFrames: 90,
+            citations: [
+              {
+                title: 'Hallucinated Citation',
+                url: 'https://fabricated.example.com/fake-stats',
+                snippet: 'Invented claim',
+                retrievedAt: '2026-11-30T00:00:00.000Z',
+              },
+            ],
+            blocks: [
+              {
+                blockType: 'gear_callout',
+                shotId: 'asset_heat_vid_s0',
+                gearName: 'JT Proflex',
+                durationSec: 3,
+              },
+            ],
+            tracks: [],
+          },
+        });
+      },
+    });
+
+    const inheritedPlan = await offlineAgent.generatePlan({
+      prompt: 'Make the suggested showcase',
+      scanRoot: '/media/wc26',
+      suggestionId: 'sug_gear_16x9',
+    });
+
+    expect(offlinePromptSeen).toContain('mode="gear_showcase"');
+    expect(offlinePromptSeen).toContain('width=1920, height=1080, targetDurationSec=12');
+    expect(inheritedPlan.mode).toBe('gear_showcase');
+    expect(inheritedPlan.width).toBe(1920);
+    expect(inheritedPlan.height).toBe(1080);
+    expect(inheritedPlan.citations).toEqual([]);
+
+    // Part B: fetch_page records verified citation and filters out any extra unverified URLs emitted by LLM
+    let step = 0;
+    const fetchPageAgent = new DirectorAgent({
+      store,
+      registry,
+      webSearch,
+      chatCompletionOverride: async () => {
+        step += 1;
+        if (step === 1) {
+          return JSON.stringify({
+            tool: 'fetch_page',
+            args: { url: 'https://jtpaintball.com/proflex-specs' },
+          });
+        }
+        return JSON.stringify({
+          finalPlan: {
+            id: 'plan_fetch_page_verified',
+            title: 'Verified Page Citation Plan',
+            mode: 'gear_showcase',
+            durationInFrames: 90,
+            citations: [
+              {
+                title: 'JT Proflex Official Specs',
+                url: 'https://jtpaintball.com/proflex-specs',
+                snippet: 'Thermal lens tournament mask',
+                retrievedAt: '2026-11-30T00:00:00.000Z',
+              },
+              {
+                title: 'Unverified Extra URL',
+                url: 'https://hallucinated.example.com/nope',
+                snippet: 'Fake',
+                retrievedAt: '2026-11-30T00:00:00.000Z',
+              },
+            ],
+            blocks: [
+              {
+                blockType: 'gear_callout',
+                shotId: 'asset_heat_vid_s0',
+                gearName: 'JT Proflex',
+                durationSec: 3,
+              },
+            ],
+            tracks: [],
+          },
+        });
+      },
+    });
+
+    const verifiedPlan = await fetchPageAgent.generatePlan({
+      prompt: 'Create a verified Proflex showcase',
+      scanRoot: '/media/wc26',
+    });
+    expect(verifiedPlan.citations).toHaveLength(1);
+    expect(verifiedPlan.citations[0]?.url).toBe('https://jtpaintball.com/proflex-specs');
+  });
 });

@@ -55,8 +55,10 @@ async function runWithConcurrency<T>(
   concurrency: number,
   worker: (item: T, index: number) => Promise<void>,
 ): Promise<void> {
+  const safeConcurrency =
+    Number.isFinite(concurrency) && concurrency >= 1 ? Math.min(16, Math.trunc(concurrency)) : 1;
   let cursor = 0;
-  const runners = Array.from({ length: Math.max(1, concurrency) }, async () => {
+  const runners = Array.from({ length: safeConcurrency }, async () => {
     while (cursor < items.length) {
       const idx = cursor;
       cursor += 1;
@@ -79,6 +81,7 @@ export class MediaScanner {
     await ensureMediaBinaries();
     const resolvedRoot = path.resolve(rootDir);
     const files = await crawlMediaFiles(resolvedRoot);
+    this.store.pruneMissingAssets(resolvedRoot, new Set(files.map((f) => f.filePath)));
 
     options.onProgress?.({
       stage: 'discovered',
@@ -197,22 +200,32 @@ export class MediaScanner {
           });
 
           for (const shot of shots) {
-            const analysis = await options.vision.analyzeShot({
+            shot.analysis = await options.vision.analyzeShot({
               keyframePath: shot.keyframePath,
               relativePath,
               folderTags,
             });
-            shot.analysis = analysis;
+          }
 
-            if (options.embeddings) {
+          if (options.embeddings) {
+            options.onProgress?.({
+              stage: 'embedding',
+              message: `Embedding ${shots.length} analyzed shot(s) for ${relativePath}`,
+              processedFiles,
+              totalFiles: files.length,
+              filePath,
+            });
+
+            for (const shot of shots) {
+              const analysis = shot.analysis;
               const docText = [
                 relativePath,
                 ...folderTags,
-                analysis.teamName ?? '',
-                analysis.caption,
-                ...analysis.subjects,
-                ...analysis.detectedGear,
-                analysis.shotFraming,
+                analysis?.teamName ?? '',
+                analysis?.caption ?? '',
+                ...(analysis?.subjects ?? []),
+                ...(analysis?.detectedGear ?? []),
+                analysis?.shotFraming ?? '',
               ]
                 .filter(Boolean)
                 .join(' ');

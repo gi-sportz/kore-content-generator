@@ -58,15 +58,20 @@ export class ModelRegistry {
   private readonly fetchImpl: typeof fetch;
   private roles: ModelRoleConfig;
   private cachedModels: ModelDescriptor[] = [];
-  private rolesAutoBootstrapped = false;
+  private bootstrappedRoles: {
+    vision: boolean;
+    embeddings: boolean;
+    director: boolean;
+  };
 
   constructor(options: ModelRegistryOptions = {}) {
     this.env = options.env ?? process.env;
     this.fetchImpl = options.fetchImpl ?? fetch;
-    const baseUrl =
+    const baseUrl = (
       options.initialRoles?.lmStudioBaseUrl ??
       this.env.LM_STUDIO_BASE_URL ??
-      'http://localhost:1234/v1';
+      'http://localhost:1234/v1'
+    ).replace(/\/+$/, '');
 
     this.roles = {
       lmStudioBaseUrl: baseUrl,
@@ -84,9 +89,11 @@ export class ModelRegistry {
         temperature: 0.3,
       },
     };
-    if (options.initialRoles?.vision || options.initialRoles?.director) {
-      this.rolesAutoBootstrapped = true;
-    }
+    this.bootstrappedRoles = {
+      vision: Boolean(options.initialRoles?.vision),
+      embeddings: Boolean(options.initialRoles?.embeddings),
+      director: Boolean(options.initialRoles?.director),
+    };
   }
 
   getRoles(): ModelRoleConfig {
@@ -94,11 +101,23 @@ export class ModelRegistry {
   }
 
   updateRoles(patch: Partial<ModelRoleConfig>): ModelRoleConfig {
+    const normalizedPatch: Partial<ModelRoleConfig> = { ...patch };
+    if (normalizedPatch.lmStudioBaseUrl !== undefined) {
+      normalizedPatch.lmStudioBaseUrl = normalizedPatch.lmStudioBaseUrl.replace(/\/+$/, '');
+    }
     this.roles = {
       ...this.roles,
-      ...patch,
+      ...normalizedPatch,
     };
-    this.rolesAutoBootstrapped = true;
+    if (normalizedPatch.vision) {
+      this.bootstrappedRoles.vision = true;
+    }
+    if (normalizedPatch.embeddings) {
+      this.bootstrappedRoles.embeddings = true;
+    }
+    if (normalizedPatch.director) {
+      this.bootstrappedRoles.director = true;
+    }
     return this.getRoles();
   }
 
@@ -186,32 +205,39 @@ export class ModelRegistry {
 
     this.cachedModels = discovered;
 
-    // Auto-select available models on first discovery if defaults aren't loaded
-    if (!this.rolesAutoBootstrapped && discovered.length > 0) {
-      const vl = discovered.find((m) => m.capabilities.vision);
-      const emb = discovered.find((m) => m.capabilities.embeddings);
-      const dir =
-        discovered.find(
-          (m) =>
-            m.capabilities.toolCalling &&
-            !m.capabilities.embeddings &&
-            m.modelId === this.roles.director.modelId
-        ) ?? discovered.find((m) => m.capabilities.toolCalling && !m.capabilities.embeddings);
-
-      if (vl) {
-        this.roles.vision = { provider: vl.provider, modelId: vl.modelId };
+    // Auto-select available models on first discovery per un-bootstrapped role
+    if (discovered.length > 0) {
+      if (!this.bootstrappedRoles.vision) {
+        const vl = discovered.find((m) => m.capabilities.vision);
+        if (vl) {
+          this.roles.vision = { provider: vl.provider, modelId: vl.modelId };
+          this.bootstrappedRoles.vision = true;
+        }
       }
-      if (emb) {
-        this.roles.embeddings = { provider: emb.provider, modelId: emb.modelId };
+      if (!this.bootstrappedRoles.embeddings) {
+        const emb = discovered.find((m) => m.capabilities.embeddings);
+        if (emb) {
+          this.roles.embeddings = { provider: emb.provider, modelId: emb.modelId };
+          this.bootstrappedRoles.embeddings = true;
+        }
       }
-      if (dir) {
-        this.roles.director = {
-          provider: dir.provider,
-          modelId: dir.modelId,
-          temperature: 0.3,
-        };
+      if (!this.bootstrappedRoles.director) {
+        const dir =
+          discovered.find(
+            (m) =>
+              m.capabilities.toolCalling &&
+              !m.capabilities.embeddings &&
+              m.modelId === this.roles.director.modelId
+          ) ?? discovered.find((m) => m.capabilities.toolCalling && !m.capabilities.embeddings);
+        if (dir) {
+          this.roles.director = {
+            provider: dir.provider,
+            modelId: dir.modelId,
+            temperature: 0.3,
+          };
+          this.bootstrappedRoles.director = true;
+        }
       }
-      this.rolesAutoBootstrapped = true;
     }
 
     return discovered;
@@ -257,14 +283,26 @@ export class ModelRegistry {
 
   assertVisionModelCapable(): void {
     const active = this.roles.vision;
+    const availableVl = this.cachedModels
+      .filter((m) => m.capabilities.vision)
+      .map((m) => `${m.provider}:${m.modelId}`);
+
     const known = this.cachedModels.find(
       (m) => m.provider === active.provider && m.modelId === active.modelId
     );
+
+    if (
+      active.provider === 'lmstudio' &&
+      this.cachedModels.some((m) => m.provider === 'lmstudio') &&
+      !known
+    ) {
+      throw new Error(
+        `Configured LM Studio vision model "${active.modelId}" was not found in discovered LM Studio models. Available vision models: ${availableVl.join(', ') || 'none detected'}`
+      );
+    }
+
     const caps = known?.capabilities ?? classifyModelCapabilities(active.modelId);
     if (!caps.vision) {
-      const availableVl = this.cachedModels
-        .filter((m) => m.capabilities.vision)
-        .map((m) => `${m.provider}:${m.modelId}`);
       throw new Error(
         `Configured vision model "${active.provider}:${active.modelId}" does not appear to support image inputs. Available vision models: ${availableVl.join(', ') || 'none detected'}`
       );
@@ -272,49 +310,91 @@ export class ModelRegistry {
   }
 
   createVisionAnalyzer(): VisionAnalyzer {
-    return {
-      analyzeShot: async ({ keyframePath, relativePath, folderTags }) => {
-        this.assertVisionModelCapable();
-        const model = this.getLanguageModel(this.roles.vision);
-        const imageBytes = await readFile(keyframePath);
+    this.assertVisionModelCapable();
 
-        const prompt = [
-          'Analyze this sports/event media frame and return ONLY a valid JSON object matching this exact structure:',
-          '{',
-          '  "caption": "1-2 sentence vivid visual description",',
-          '  "teamName": "inferred team name or null",',
-          '  "subjects": ["player diving", "bunker action"],',
-          '  "detectedGear": ["JT Proflex goggles", "paintball marker", "jersey"],',
-          '  "shotFraming": "extreme_closeup" | "closeup" | "medium" | "wide" | "crowd_or_venue",',
-          '  "actionScore": 1-10 integer (10 = peak action/dive/celebration),',
-          '  "dominantColors": ["#HEX"],',
-          '  "qualityFlags": ["sharp", "vertical_native" | "horizontal_native"]',
-          '}',
-          `File relative path: "${relativePath}". Folder hierarchy tags: ${JSON.stringify(folderTags)}.`,
-        ].join('\n');
+    let lmStudioWarmupPromise: Promise<void> | null = null;
+    let warmedLmStudioModelId: string | null = null;
 
-        const result = await generateText({
+    const runSingleShotAnalysis = async ({
+      keyframePath,
+      relativePath,
+      folderTags,
+    }: {
+      keyframePath: string;
+      relativePath: string;
+      folderTags: string[];
+    }) => {
+      this.assertVisionModelCapable();
+      const model = this.getLanguageModel(this.roles.vision);
+      const imageBytes = await readFile(keyframePath);
+
+      const prompt = [
+        'Analyze this sports/event media frame and return ONLY a valid JSON object matching this exact structure:',
+        '{',
+        '  "caption": "1-2 sentence vivid visual description",',
+        '  "teamName": "inferred team name or null",',
+        '  "subjects": ["player diving", "bunker action"],',
+        '  "detectedGear": ["JT Proflex goggles", "paintball marker", "jersey"],',
+        '  "shotFraming": "extreme_closeup" | "closeup" | "medium" | "wide" | "crowd_or_venue",',
+        '  "actionScore": 1-10 integer (10 = peak action/dive/celebration),',
+        '  "dominantColors": ["#HEX"],',
+        '  "qualityFlags": ["sharp", "vertical_native" | "horizontal_native"]',
+        '}',
+        `File relative path: "${relativePath}". Folder hierarchy tags: ${JSON.stringify(folderTags)}.`,
+      ].join('\n');
+
+      const result = await generateText({
+        model,
+        temperature: 0.1,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: prompt },
+              { type: 'image', image: imageBytes, mimeType: 'image/jpeg' },
+            ],
+          },
+        ],
+      });
+
+      return parseWithZodRepair(VisualAnalysisSchema, result.text, async (issues) => {
+        const repairRes = await generateText({
           model,
-          temperature: 0.1,
-          messages: [
-            {
-              role: 'user',
-              content: [
-                { type: 'text', text: prompt },
-                { type: 'image', image: imageBytes, mimeType: 'image/jpeg' },
-              ],
-            },
-          ],
+          temperature: 0,
+          prompt: `Fix this JSON so it satisfies these validation errors (${issues}). Return ONLY valid JSON:\n${result.text}`,
+        });
+        return repairRes.text;
+      });
+    };
+
+    return {
+      analyzeShot: async (input) => {
+        const activeVision = this.roles.vision;
+        if (activeVision.provider !== 'lmstudio') {
+          return runSingleShotAnalysis(input);
+        }
+
+        while (warmedLmStudioModelId !== activeVision.modelId && lmStudioWarmupPromise !== null) {
+          await lmStudioWarmupPromise;
+        }
+
+        if (warmedLmStudioModelId === activeVision.modelId) {
+          return runSingleShotAnalysis(input);
+        }
+
+        let releaseWarmup!: () => void;
+        lmStudioWarmupPromise = new Promise<void>((resolve) => {
+          releaseWarmup = resolve;
         });
 
-        return parseWithZodRepair(VisualAnalysisSchema, result.text, async (issues) => {
-          const repairRes = await generateText({
-            model,
-            temperature: 0,
-            prompt: `Fix this JSON so it satisfies these validation errors (${issues}). Return ONLY valid JSON:\n${result.text}`,
-          });
-          return repairRes.text;
-        });
+        try {
+          const analysis = await runSingleShotAnalysis(input);
+          warmedLmStudioModelId = activeVision.modelId;
+          return analysis;
+        } finally {
+          lmStudioWarmupPromise = null;
+          releaseWarmup();
+        }
       },
     };
   }

@@ -282,4 +282,124 @@ describe('MediaSqliteStore & MediaScanner', () => {
 
     store.close();
   });
+
+  it('batches all vision calls before embeddings on multi-shot assets, prunes deleted/renamed files on rescan, and sanitizes invalid concurrency', async () => {
+    const store = new MediaSqliteStore(path.join(dataDir, 'index.sqlite'));
+    const scanner = new MediaScanner({ store, dataDir });
+
+    // Create a 2-shot video with a hard black -> white scene change (scene=1.0 > 0.28) so multiple shots are extracted
+    const multiShotVideo = path.join(mediaRoot, 'Houston Heat', 'two_scene.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=black:s=160x160:d=1.2:r=24',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=white:s=160x160:d=1.2:r=24',
+      '-filter_complex',
+      '[0:v][1:v]concat=n=2:v=1:a=0[outv]',
+      '-map',
+      '[outv]',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      multiShotVideo,
+    ]);
+
+    // Remove sample.jpg first so only two_scene.mp4 is scanned in the ordering check
+    const sampleImg = path.join(mediaRoot, 'Houston Heat', 'sample.jpg');
+    await rm(sampleImg);
+
+    const callOrder: string[] = [];
+    const firstSummary = await scanner.scanDirectory(mediaRoot, {
+      concurrency: Number.NaN, // Verify NaN concurrency sanitizes cleanly to 1 instead of skipping work
+      vision: {
+        analyzeShot: async ({ keyframePath }) => {
+          callOrder.push(`vision:${path.basename(keyframePath)}`);
+          return {
+            caption: 'Two-scene paintball clip',
+            teamName: 'Houston Heat',
+            subjects: ['breakout'],
+            detectedGear: ['JT Proflex'],
+            shotFraming: 'wide',
+            actionScore: 8,
+            dominantColors: ['#FF0000'],
+            qualityFlags: ['sharp'],
+          };
+        },
+      },
+      embeddings: {
+        embed: async () => {
+          callOrder.push('embed');
+          return new Float32Array([1, 0, 0, 0]);
+        },
+      },
+    });
+
+    expect(firstSummary.indexedAssets).toBe(1);
+    expect(firstSummary.totalShotsIndexed).toBeGreaterThanOrEqual(2);
+
+    // Every vision call for the asset must precede every embed call for that asset
+    const firstEmbedIdx = callOrder.indexOf('embed');
+    const lastVisionIdx = callOrder.reduce(
+      (acc, entry, idx) => (entry.startsWith('vision:') ? idx : acc),
+      -1
+    );
+    expect(firstEmbedIdx).toBeGreaterThan(0);
+    expect(lastVisionIdx).toBeLessThan(firstEmbedIdx);
+
+    // Insert an asset under a DIFFERENT scanRoot to verify pruning is scoped to resolvedRoot
+    const otherRoot = path.join(tempRoot, 'Other Event');
+    store.upsertAssetWithShots(
+      otherRoot,
+      {
+        id: 'other_root_asset',
+        filePath: path.join(otherRoot, 'keep.jpg'),
+        relativePath: 'keep.jpg',
+        folderTags: [],
+        kind: 'image',
+        fingerprint: '1:1',
+        width: 360,
+        height: 640,
+        aspectRatio: 0.5625,
+        durationSec: 0,
+        fps: null,
+        videoCodec: null,
+        hasAudio: false,
+        audioPeaksSec: [],
+        createdAt: '2026-12-01T00:00:00.000Z',
+        indexedAt: '2026-12-01T00:00:00.000Z',
+      },
+      [
+        {
+          id: 'other_root_asset_s0',
+          assetId: 'other_root_asset',
+          shotIndex: 0,
+          startSec: 0,
+          endSec: 0,
+          durationSec: 0,
+          keyframePath: '/tmp/keep.jpg',
+          analysis: null,
+        },
+      ],
+      new Map(),
+      false
+    );
+
+    // Delete two_scene.mp4 from mediaRoot and rescan with out-of-range concurrency (999 -> clamped to 16)
+    await rm(multiShotVideo);
+    const prunedSummary = await scanner.scanDirectory(mediaRoot, { concurrency: 999 });
+    expect(prunedSummary.totalDiscovered).toBe(0);
+    expect(store.listAssets(mediaRoot)).toHaveLength(0);
+    expect(store.searchShots({ scanRoot: mediaRoot, queryText: 'paintball' })).toHaveLength(0);
+    expect(store.listAssets(otherRoot)).toHaveLength(1);
+
+    store.close();
+  });
 });

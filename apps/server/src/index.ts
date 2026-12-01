@@ -21,11 +21,12 @@ function isMainModule(): boolean {
 
 if (isMainModule()) {
   const port = Number(process.env.KORE_PORT ?? 4310);
+  const hostname = process.env.KORE_HOST ?? '127.0.0.1';
   const runtime = createStudioRuntime();
   const app = createServerApp(runtime);
 
-  const server = serve({ fetch: app.fetch, port }, (info) => {
-    console.log(`Kore Content Generator API listening on http://localhost:${info.port}`);
+  const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
+    console.log(`Kore Content Generator API listening on http://${hostname}:${info.port}`);
   });
 
   const shutdown = (): void => {

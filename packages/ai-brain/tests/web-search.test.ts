@@ -186,4 +186,61 @@ describe('WebSearchService', () => {
     expect(downPage.error).toBe('ECONNRESET');
     expect(downPage.text).toBe('');
   });
+
+  it('blocks SSRF loopback/private/link-local targets in fetchPage and avoids double-decoding DuckDuckGo uddg URLs', async () => {
+    const fetchSpy = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => '<html><head><title>Public</title></head><body>Allowed</body></html>',
+    })) as unknown as typeof fetch;
+
+    const service = new WebSearchService({ env: {}, fetchImpl: fetchSpy });
+
+    const unsafeUrls = [
+      'not-a-valid-url',
+      'file:///etc/passwd',
+      'ftp://example.com/archive.zip',
+      'http://localhost:4310/api/health',
+      'http://internal.localhost/admin',
+      'http://127.0.0.1:1234/v1/models',
+      'http://127.255.0.1/',
+      'http://10.0.0.12/secret',
+      'http://192.168.1.20/router',
+      'http://172.16.0.1/internal',
+      'http://172.31.255.255/internal',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://0.0.0.0:8080/',
+      'http://[::1]:4310/api/models',
+      'http://[fc00::1]/',
+      'http://[fd00:1234::1]/',
+      'http://[fe80::1]/',
+      'http://[::ffff:127.0.0.1]/',
+    ];
+
+    for (const target of unsafeUrls) {
+      const blocked = await service.fetchPage(target);
+      expect(blocked).toEqual({
+        url: target,
+        title: '',
+        text: '',
+        error: 'Blocked unsafe URL target',
+      });
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Public 172.32.x.x (outside 172.16..31) is permitted
+    const allowed = await service.fetchPage('https://172.32.0.10/article');
+    expect(allowed.error).toBeUndefined();
+    expect(allowed.text).toContain('Allowed');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // uddg target containing literal percent-encoded %20 and %2B must NOT be double-decoded
+    const encodedTarget = 'https://nxlpaintball.com/docs/pro%20roster%2B2026?x=1%252';
+    const ddgHtml = `
+      <a class="result__a" href="//duckduckgo.com/l/?uddg=${encodeURIComponent(encodedTarget)}">Pro Roster</a>
+      <a class="result__snippet">Official PDF</a>
+    `;
+    const results = parseDuckDuckGoHtml(ddgHtml, 3);
+    expect(results[0]?.url).toBe(encodedTarget);
+  });
 });
