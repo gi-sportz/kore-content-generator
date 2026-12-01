@@ -1,0 +1,27 @@
+{
+  "name": "kore-content-generator",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit -p packages/contracts/tsconfig.json && tsc --noEmit -p packages/media-scanner/tsconfig.json && tsc --noEmit -p packages/ai-brain/tsconfig.json && tsc --noEmit -p apps/server/tsconfig.json",
+    "server": "tsx apps/server/src/index.ts",
+    "cli": "tsx apps/server/src/cli.ts"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
