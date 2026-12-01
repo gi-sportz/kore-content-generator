@@ -280,10 +280,27 @@ export class DirectorAgent {
       '',
       'When ready to output the Remotion edit plan, reply ONLY with JSON: {"finalPlan": { ... }}',
       `Target parameters: id="${planId}", mode="${mode}", fps=${fps}, width=${width}, height=${height}, targetDurationSec=${targetSec}.`,
+      'Exact finalPlan top-level shape:',
+      '{"title": string, "directorNotes": string, "durationInFrames": number, "blocks": [...], "tracks": [...]}',
+      'Exact SemanticBlock variants for `blocks` (used in "hype_reel", "gear_showcase", "event_recap" with `tracks: []`):',
+      '- {"blockType": "hero_intro", "shotId": string, "headline": string, "subtitle"?: string, "badgeText"?: string, "durationSec": number}',
+      '- {"blockType": "beat_montage", "cuts": [{"shotId": string, "durationSec": number, "captionText"?: string}], "transitionStyle": "flash"|"cut"|"whip_pan"|"slide_up"|"crossfade"|"glitch"}',
+      '- {"blockType": "gear_callout", "shotId": string, "gearName": string, "teamBadge"?: string, "highlightLabel"?: string, "anchorXPct": number, "anchorYPct": number, "durationSec": number}',
+      '- {"blockType": "stat_story_card", "shotId": string, "headline": string, "stats": [{"label": string, "value": string}], "durationSec": number}',
+      '- {"blockType": "team_spotlight", "shotId": string, "supportingShotIds"?: string[], "teamName": string, "subtitle"?: string, "durationSec": number}',
+      '- {"blockType": "outro_cta", "shotId": string, "headline": string, "ctaText": string, "eventTag"?: string, "durationSec": number}',
+      'Exact Track variants for `tracks` (used directly in "custom_creative"):',
+      '{"id": string, "trackType": "video_or_photo"|"overlay_graphic"|"typography"|"audio", "items": [{"id": string, "startFrame": number, "durationInFrames": number, "enterTransition": "cut"|"flash"|"crossfade"|"slide_up"|"whip_pan", "exitTransition": "none"|"crossfade", "keyframes": [{"frameOffset": number, "scale"?: number, "opacity"?: number, "x"?: number, "y"?: number, "easing": "spring"|"ease_out"|"linear"}], "payload": <Payload>}]}',
+      'Exact item `payload` variants:',
+      '- {"kind": "video_clip", "assetId": string, "shotId"?: string, "trimStartSec": number, "trimEndSec": number, "playbackRate": 1, "volume": 1, "fit": "cover"}',
+      '- {"kind": "photo_motion", "assetId": string, "shotId"?: string, "motionPreset": "ken_burns_in"|"ken_burns_out"|"pan_right"|"pan_left", "fit": "cover", "frameStyle": "full"}',
+      '- {"kind": "kinetic_text", "text": string, "animationStyle": "word_pop"|"stagger_lines"|"slam"|"typewriter"|"minimal_fade", "fontSizePx": number, "color": "#FFFFFF", "align": "center", "position": {"xPct": 50, "yPct": 50}}',
+      '- {"kind": "graphic_badge", "variant": "lower_third"|"gear_pointer"|"stat_bar"|"scoreboard"|"glass_card", "primaryText": string, "secondaryText"?: string, "stats"?: [{"label": string, "value": string}], "position": {"xPct": 50, "yPct": 82}}',
+      '- {"kind": "audio_cue", "builtInCue": "whoosh"|"sub_drop"|"camera_shutter"|"riser", "volume": 0.7}',
       'Rules for finalPlan:',
-      '1. Every referenced assetId and shotId MUST come from the indexed media inventory.',
-      '2. For modes "hype_reel", "gear_showcase", or "event_recap", you may populate `blocks` (using blockType: "hero_intro" | "beat_montage" | "gear_callout" | "stat_story_card" | "team_spotlight" | "outro_cta") and set `tracks: []` so the deterministic Plan Compiler builds frame-accurate tracks.',
-      '3. For mode "custom_creative" (or whenever custom multi-layer animations are needed), populate `tracks` directly with trackType ("video_or_photo" | "overlay_graphic" | "typography" | "audio") and items using payload.kind ("video_clip" | "photo_motion" | "kinetic_text" | "graphic_badge" | "audio_cue") plus keyframes.',
+      '1. Every referenced assetId and shotId MUST come verbatim from the indexed media inventory.',
+      '2. For modes "hype_reel", "gear_showcase", or "event_recap", populate `blocks` using the exact fields above and set `tracks: []`.',
+      '3. For mode "custom_creative", set `blocks: []` and populate `tracks` directly using the exact `payload` variants above.',
       '4. Never use video_clip on an image asset (use photo_motion for images) or photo_motion on a video asset (use video_clip for videos). Ensure trimStartSec < trimEndSec <= assetDurationSec.',
     ].join('\n');
 
@@ -374,6 +391,10 @@ export class DirectorAgent {
           ? ({ ...(raw as Record<string, unknown>) } as Record<string, unknown>)
           : {};
       obj.id = typeof obj.id === 'string' && obj.id.length > 0 ? obj.id : planId;
+      obj.title =
+        typeof obj.title === 'string' && obj.title.trim().length > 0
+          ? obj.title
+          : matchedSuggestion?.title ?? request.prompt.slice(0, 80);
       obj.createdAt =
         typeof obj.createdAt === 'string' ? obj.createdAt : new Date().toISOString();
       obj.mode = obj.mode ?? mode;

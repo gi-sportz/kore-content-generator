@@ -14,8 +14,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit -p packages/contracts/tsconfig.json && tsc --noEmit -p packages/media-scanner/tsconfig.json && tsc --noEmit -p packages/ai-brain/tsconfig.json && tsc --noEmit -p apps/server/tsconfig.json",
-    "server": "tsx apps/server/src/index.ts",
-    "cli": "tsx apps/server/src/cli.ts"
+    "server": "node --import tsx apps/server/src/index.ts",
+    "cli": "node --import tsx apps/server/src/cli.ts"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",
