@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import type { CoreMessage } from 'ai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MediaSqliteStore } from '@kore/media-scanner';
 import {
@@ -494,5 +495,316 @@ describe('PatternEngine, PlanCompiler & DirectorAgent', () => {
     expect(steps).toContain('completed');
     expect(plan.durationInFrames).toBe(180);
     expect(plan.tracks.find((t) => t.trackType === 'video_or_photo')?.items).toHaveLength(2);
+  });
+
+  it('rejects photo_motion on video assets, mismatched shotId/assetId pairs, and inverted trimEndSec <= trimStartSec', () => {
+    const basePlan = {
+      id: 'plan_bounds_check',
+      title: 'Symmetric Bounds Test',
+      createdAt: '2026-11-30T00:00:00.000Z',
+      mode: 'custom_creative' as const,
+      fps: 30 as const,
+      width: 1080,
+      height: 1920,
+      durationInFrames: 90,
+      theme: {
+        primaryColor: '#FF0000',
+        accentColor: '#FFFF00',
+        backgroundColor: '#000000',
+        headingFont: 'Inter',
+        bodyFont: 'Inter',
+      },
+      directorNotes: '',
+      citations: [],
+      blocks: [],
+    };
+
+    // 1. photo_motion referencing a video asset
+    const photoOnVideo = validateAndNormalizeTimelinePlan(
+      {
+        ...basePlan,
+        tracks: [
+          {
+            id: 't1',
+            trackType: 'video_or_photo',
+            items: [
+              {
+                id: 'pm_bad_kind',
+                startFrame: 0,
+                durationInFrames: 90,
+                enterTransition: 'cut',
+                exitTransition: 'none',
+                keyframes: [],
+                payload: {
+                  kind: 'photo_motion',
+                  assetId: 'asset_heat_vid',
+                  motionPreset: 'ken_burns_in',
+                  fit: 'cover',
+                  frameStyle: 'full',
+                },
+              },
+            ],
+          },
+        ],
+      },
+      store
+    );
+    expect(photoOnVideo.valid).toBe(false);
+    if (!photoOnVideo.valid) {
+      expect(photoOnVideo.errors).toContain(
+        'photo_motion item "pm_bad_kind" references video asset "asset_heat_vid" (use video_clip instead)'
+      );
+    }
+
+    // 2. Mismatched shotId / assetId on both video_clip and photo_motion
+    const mismatchedOwnership = validateAndNormalizeTimelinePlan(
+      {
+        ...basePlan,
+        tracks: [
+          {
+            id: 't1',
+            trackType: 'video_or_photo',
+            items: [
+              {
+                id: 'vc_mismatch',
+                startFrame: 0,
+                durationInFrames: 60,
+                enterTransition: 'cut',
+                exitTransition: 'none',
+                keyframes: [],
+                payload: {
+                  kind: 'video_clip',
+                  assetId: 'asset_heat_vid',
+                  shotId: 'asset_dynasty_img_s0',
+                  trimStartSec: 0,
+                  trimEndSec: 2,
+                  playbackRate: 1,
+                  volume: 1,
+                  fit: 'cover',
+                },
+              },
+              {
+                id: 'pm_mismatch',
+                startFrame: 60,
+                durationInFrames: 60,
+                enterTransition: 'cut',
+                exitTransition: 'none',
+                keyframes: [],
+                payload: {
+                  kind: 'photo_motion',
+                  assetId: 'asset_dynasty_img',
+                  shotId: 'asset_heat_vid_s0',
+                  motionPreset: 'ken_burns_in',
+                  fit: 'cover',
+                  frameStyle: 'full',
+                },
+              },
+            ],
+          },
+        ],
+      },
+      store
+    );
+    expect(mismatchedOwnership.valid).toBe(false);
+    if (!mismatchedOwnership.valid) {
+      expect(mismatchedOwnership.errors.some((e) => e.includes('vc_mismatch'))).toBe(true);
+      expect(mismatchedOwnership.errors.some((e) => e.includes('pm_mismatch'))).toBe(true);
+    }
+
+    // 3. Inverted trimEndSec <= trimStartSec on video_clip
+    const invertedTrim = validateAndNormalizeTimelinePlan(
+      {
+        ...basePlan,
+        tracks: [
+          {
+            id: 't1',
+            trackType: 'video_or_photo',
+            items: [
+              {
+                id: 'vc_inverted',
+                startFrame: 0,
+                durationInFrames: 60,
+                enterTransition: 'cut',
+                exitTransition: 'none',
+                keyframes: [],
+                payload: {
+                  kind: 'video_clip',
+                  assetId: 'asset_heat_vid',
+                  trimStartSec: 6,
+                  trimEndSec: 4,
+                  playbackRate: 1,
+                  volume: 1,
+                  fit: 'cover',
+                },
+              },
+            ],
+          },
+        ],
+      },
+      store
+    );
+    expect(invertedTrim.valid).toBe(false);
+    if (!invertedTrim.valid) {
+      expect(invertedTrim.errors).toContain(
+        'video_clip "vc_inverted" trimEndSec (4s) must be greater than trimStartSec (6s)'
+      );
+    }
+  });
+
+  it('preserves strict user/assistant alternation across tool-budget exhaustion + self-repair and handles tool/embedding errors gracefully', async () => {
+    const registry = new ModelRegistry({ env: {} });
+    vi.spyOn(registry, 'createEmbeddingGenerator').mockReturnValue({
+      embed: vi.fn(async () => {
+        throw new Error('Embedding endpoint offline');
+      }),
+    });
+
+    const webSearch = new WebSearchService({
+      env: {},
+      fetchImpl: vi.fn(async () => {
+        throw new Error('Network unreachable');
+      }) as unknown as typeof fetch,
+    });
+    vi.spyOn(webSearch, 'fetchPage').mockRejectedValue(new Error('Fetch page exploded'));
+
+    const snapshots: Array<Array<{ role: string; content: unknown }>> = [];
+    let callCount = 0;
+
+    const brokenForcedReply = JSON.stringify({
+      finalPlan: {
+        id: 'plan_budget_repair',
+        title: 'Budget Exhausted Edit',
+        mode: 'custom_creative',
+        fps: 30,
+        width: 1080,
+        height: 1920,
+        durationInFrames: 90,
+        blocks: [],
+        tracks: [
+          {
+            id: 't1',
+            trackType: 'video_or_photo',
+            items: [
+              {
+                id: 'bad_photo_on_vid',
+                startFrame: 0,
+                durationInFrames: 90,
+                enterTransition: 'cut',
+                exitTransition: 'none',
+                keyframes: [],
+                payload: {
+                  kind: 'photo_motion',
+                  assetId: 'asset_heat_vid',
+                  motionPreset: 'ken_burns_in',
+                  fit: 'cover',
+                  frameStyle: 'full',
+                },
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const mockChat = vi.fn(async (messages: CoreMessage[]) => {
+      callCount += 1;
+      snapshots.push(messages.map((m) => ({ role: m.role, content: m.content })));
+
+      // Exhaust all 5 ReAct steps with tool calls (including degraded search_shots & throwing fetch_page)
+      if (callCount === 1) {
+        return JSON.stringify({ tool: 'search_shots', args: { query: 'Houston Heat' } });
+      }
+      if (callCount === 2) {
+        return JSON.stringify({ tool: 'fetch_page', args: { url: 'https://broken.example.com' } });
+      }
+      if (callCount <= 5) {
+        return JSON.stringify({ tool: 'list_team_summary', args: {} });
+      }
+      // Call 6: forced tool-budget completion -> emit broken plan (photo_motion on video asset)
+      if (callCount === 6) {
+        return brokenForcedReply;
+      }
+      // Call 7: 1-turn self-repair -> emit valid plan
+      return JSON.stringify({
+        finalPlan: {
+          id: 'plan_budget_repair',
+          title: 'Budget Exhausted Edit',
+          mode: 'custom_creative',
+          fps: 30,
+          width: 1080,
+          height: 1920,
+          durationInFrames: 90,
+          blocks: [],
+          tracks: [
+            {
+              id: 't1',
+              trackType: 'video_or_photo',
+              items: [
+                {
+                  id: 'fixed_vid_clip',
+                  startFrame: 0,
+                  durationInFrames: 90,
+                  enterTransition: 'cut',
+                  exitTransition: 'none',
+                  keyframes: [],
+                  payload: {
+                    kind: 'video_clip',
+                    assetId: 'asset_heat_vid',
+                    shotId: 'asset_heat_vid_s0',
+                    trimStartSec: 0,
+                    trimEndSec: 3,
+                    playbackRate: 1,
+                    volume: 1,
+                    fit: 'cover',
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      });
+    });
+
+    const agent = new DirectorAgent({
+      store,
+      registry,
+      webSearch,
+      chatCompletionOverride: mockChat,
+    });
+
+    const plan = await agent.generatePlan({
+      prompt: 'Make a Houston Heat clip after exhausting tool budget',
+      scanRoot: '/media/wc26',
+      mode: 'custom_creative',
+      aspectRatio: '9:16',
+      targetDurationSec: 3,
+    });
+
+    expect(plan.id).toBe('plan_budget_repair');
+    expect(callCount).toBe(7);
+
+    // Every single LLM call must have [system, user, assistant, user, ..., user] strict alternation
+    for (const callMessages of snapshots) {
+      expect(callMessages[0]?.role).toBe('system');
+      expect(callMessages[1]?.role).toBe('user');
+      expect(callMessages[callMessages.length - 1]?.role).toBe('user');
+      for (let i = 2; i < callMessages.length; i += 1) {
+        expect(callMessages[i]?.role).not.toBe(callMessages[i - 1]?.role);
+      }
+    }
+
+    // Verify search_shots degraded gracefully to FTS5 keyword search when embed() threw
+    const afterSearchMsg = String(snapshots[1]?.[3]?.content ?? '');
+    expect(afterSearchMsg).toContain('asset_heat_vid_s0');
+
+    // Verify fetch_page error was caught and serialized as {"error": ...}
+    const afterFetchPageMsg = String(snapshots[2]?.[5]?.content ?? '');
+    expect(afterFetchPageMsg).toContain('Fetch page exploded');
+
+    // Verify the broken forced reply was pushed as an assistant turn before the self-repair user prompt
+    const finalCallMsgs = snapshots[6] ?? [];
+    const forcedAssistantMsg = finalCallMsgs[finalCallMsgs.length - 2];
+    expect(forcedAssistantMsg?.role).toBe('assistant');
+    expect(forcedAssistantMsg?.content).toBe(brokenForcedReply);
   });
 });

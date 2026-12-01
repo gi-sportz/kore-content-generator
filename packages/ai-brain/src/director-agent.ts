@@ -90,136 +90,147 @@ export class DirectorAgent {
     scanRoot: string | undefined,
     collectedCitations: Citation[]
   ): Promise<string> {
-    if (toolName === 'search_shots') {
-      const queryText = typeof args.query === 'string' ? args.query : undefined;
-      const embGen = this.registry.createEmbeddingGenerator();
-      const queryEmbedding = queryText ? await embGen.embed(queryText) : undefined;
-      const hits = this.store.searchShots({
-        scanRoot,
-        queryText,
-        queryEmbedding,
-        teamName: typeof args.teamName === 'string' ? args.teamName : undefined,
-        gear: typeof args.gear === 'string' ? args.gear : undefined,
-        kind: args.kind === 'video' || args.kind === 'image' ? args.kind : undefined,
-        minActionScore: typeof args.minActionScore === 'number' ? args.minActionScore : undefined,
-        limit: typeof args.limit === 'number' ? args.limit : 15,
-      });
-      return JSON.stringify(
-        hits.map((h) => ({
-          shotId: h.shot.id,
-          assetId: h.asset.id,
-          kind: h.asset.kind,
-          startSec: h.shot.startSec,
-          endSec: h.shot.endSec,
-          assetDurationSec: h.asset.durationSec,
-          audioPeaksSec: h.asset.audioPeaksSec.slice(0, 8),
-          analysis: h.shot.analysis,
-          score: h.score,
-        }))
-      );
-    }
-
-    if (toolName === 'list_team_summary') {
-      const allShots = this.store.listAllShotsWithAssets(scanRoot);
-      const teamStats = new Map<
-        string,
-        {
-          shotCount: number;
-          videoShotCount: number;
-          imageShotCount: number;
-          videoDurationSec: number;
-          seenVideoAssetIds: Set<string>;
-          sourceVideoDurationSec: number;
-          gearCounts: Map<string, number>;
-        }
-      >();
-
-      for (const { shot, asset } of allShots) {
-        const team = shot.analysis?.teamName ?? asset.folderTags[0] ?? 'Uncategorized';
-        const stat = teamStats.get(team) ?? {
-          shotCount: 0,
-          videoShotCount: 0,
-          imageShotCount: 0,
-          videoDurationSec: 0,
-          seenVideoAssetIds: new Set<string>(),
-          sourceVideoDurationSec: 0,
-          gearCounts: new Map<string, number>(),
-        };
-
-        stat.shotCount += 1;
-        if (asset.kind === 'video') {
-          stat.videoShotCount += 1;
-          stat.videoDurationSec += shot.durationSec > 0 ? shot.durationSec : asset.durationSec;
-          if (!stat.seenVideoAssetIds.has(asset.id)) {
-            stat.seenVideoAssetIds.add(asset.id);
-            stat.sourceVideoDurationSec += asset.durationSec;
-          }
-        } else {
-          stat.imageShotCount += 1;
-        }
-
-        for (const gear of shot.analysis?.detectedGear ?? []) {
-          const trimmed = gear.trim();
-          if (trimmed.length > 0) {
-            stat.gearCounts.set(trimmed, (stat.gearCounts.get(trimmed) ?? 0) + 1);
+    try {
+      if (toolName === 'search_shots') {
+        const queryText = typeof args.query === 'string' ? args.query : undefined;
+        let queryEmbedding: Float32Array | undefined;
+        if (queryText) {
+          try {
+            const embGen = this.registry.createEmbeddingGenerator();
+            queryEmbedding = await embGen.embed(queryText);
+          } catch {
+            queryEmbedding = undefined;
           }
         }
-
-        teamStats.set(team, stat);
+        const hits = this.store.searchShots({
+          scanRoot,
+          queryText,
+          queryEmbedding,
+          teamName: typeof args.teamName === 'string' ? args.teamName : undefined,
+          gear: typeof args.gear === 'string' ? args.gear : undefined,
+          kind: args.kind === 'video' || args.kind === 'image' ? args.kind : undefined,
+          minActionScore: typeof args.minActionScore === 'number' ? args.minActionScore : undefined,
+          limit: typeof args.limit === 'number' ? args.limit : 15,
+        });
+        return JSON.stringify(
+          hits.map((h) => ({
+            shotId: h.shot.id,
+            assetId: h.asset.id,
+            kind: h.asset.kind,
+            startSec: h.shot.startSec,
+            endSec: h.shot.endSec,
+            assetDurationSec: h.asset.durationSec,
+            audioPeaksSec: h.asset.audioPeaksSec.slice(0, 8),
+            analysis: h.shot.analysis,
+            score: h.score,
+          }))
+        );
       }
 
-      const summary = [...teamStats.entries()]
-        .map(([teamName, stat]) => ({
-          teamName,
-          shotCount: stat.shotCount,
-          videoShotCount: stat.videoShotCount,
-          imageShotCount: stat.imageShotCount,
-          videoDurationSec: Number(stat.videoDurationSec.toFixed(2)),
-          sourceVideoDurationSec: Number(stat.sourceVideoDurationSec.toFixed(2)),
-          topDetectedGear: [...stat.gearCounts.entries()]
-            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-            .slice(0, 5)
-            .map(([gearName]) => gearName),
-        }))
-        .sort((a, b) => b.shotCount - a.shotCount || b.videoDurationSec - a.videoDurationSec);
+      if (toolName === 'list_team_summary') {
+        const allShots = this.store.listAllShotsWithAssets(scanRoot);
+        const teamStats = new Map<
+          string,
+          {
+            shotCount: number;
+            videoShotCount: number;
+            imageShotCount: number;
+            videoDurationSec: number;
+            seenVideoAssetIds: Set<string>;
+            sourceVideoDurationSec: number;
+            gearCounts: Map<string, number>;
+          }
+        >();
 
-      return JSON.stringify({ teams: summary });
-    }
+        for (const { shot, asset } of allShots) {
+          const team = shot.analysis?.teamName ?? asset.folderTags[0] ?? 'Uncategorized';
+          const stat = teamStats.get(team) ?? {
+            shotCount: 0,
+            videoShotCount: 0,
+            imageShotCount: 0,
+            videoDurationSec: 0,
+            seenVideoAssetIds: new Set<string>(),
+            sourceVideoDurationSec: 0,
+            gearCounts: new Map<string, number>(),
+          };
 
-    if (toolName === 'get_asset_details') {
-      const assetId = String(args.assetId ?? '');
-      const asset = this.store.getAssetById(assetId);
-      if (!asset) {
-        return JSON.stringify({ error: `Asset "${assetId}" not found` });
-      }
-      const shots = this.store.listShotsForAsset(assetId);
-      return JSON.stringify({ asset, shots });
-    }
+          stat.shotCount += 1;
+          if (asset.kind === 'video') {
+            stat.videoShotCount += 1;
+            stat.videoDurationSec += shot.durationSec > 0 ? shot.durationSec : asset.durationSec;
+            if (!stat.seenVideoAssetIds.has(asset.id)) {
+              stat.seenVideoAssetIds.add(asset.id);
+              stat.sourceVideoDurationSec += asset.durationSec;
+            }
+          } else {
+            stat.imageShotCount += 1;
+          }
 
-    if (toolName === 'web_search') {
-      const query = String(args.query ?? '');
-      const res = await this.webSearch.search(query, 5);
-      const now = new Date().toISOString();
-      for (const item of res.results) {
-        if (!collectedCitations.some((c) => c.url === item.url)) {
-          collectedCitations.push({
-            title: item.title,
-            url: item.url,
-            snippet: item.snippet,
-            retrievedAt: now,
-          });
+          for (const gear of shot.analysis?.detectedGear ?? []) {
+            const trimmed = gear.trim();
+            if (trimmed.length > 0) {
+              stat.gearCounts.set(trimmed, (stat.gearCounts.get(trimmed) ?? 0) + 1);
+            }
+          }
+
+          teamStats.set(team, stat);
         }
+
+        const summary = [...teamStats.entries()]
+          .map(([teamName, stat]) => ({
+            teamName,
+            shotCount: stat.shotCount,
+            videoShotCount: stat.videoShotCount,
+            imageShotCount: stat.imageShotCount,
+            videoDurationSec: Number(stat.videoDurationSec.toFixed(2)),
+            sourceVideoDurationSec: Number(stat.sourceVideoDurationSec.toFixed(2)),
+            topDetectedGear: [...stat.gearCounts.entries()]
+              .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+              .slice(0, 5)
+              .map(([gearName]) => gearName),
+          }))
+          .sort((a, b) => b.shotCount - a.shotCount || b.videoDurationSec - a.videoDurationSec);
+
+        return JSON.stringify({ teams: summary });
       }
-      return JSON.stringify(res);
-    }
 
-    if (toolName === 'fetch_page') {
-      const url = String(args.url ?? '');
-      const page = await this.webSearch.fetchPage(url, 4000);
-      return JSON.stringify(page);
-    }
+      if (toolName === 'get_asset_details') {
+        const assetId = String(args.assetId ?? '');
+        const asset = this.store.getAssetById(assetId);
+        if (!asset) {
+          return JSON.stringify({ error: `Asset "${assetId}" not found` });
+        }
+        const shots = this.store.listShotsForAsset(assetId);
+        return JSON.stringify({ asset, shots });
+      }
 
-    return JSON.stringify({ error: `Unknown tool "${toolName}"` });
+      if (toolName === 'web_search') {
+        const query = String(args.query ?? '');
+        const res = await this.webSearch.search(query, 5);
+        const now = new Date().toISOString();
+        for (const item of res.results) {
+          if (!collectedCitations.some((c) => c.url === item.url)) {
+            collectedCitations.push({
+              title: item.title,
+              url: item.url,
+              snippet: item.snippet,
+              retrievedAt: now,
+            });
+          }
+        }
+        return JSON.stringify(res);
+      }
+
+      if (toolName === 'fetch_page') {
+        const url = String(args.url ?? '');
+        const page = await this.webSearch.fetchPage(url, 4000);
+        return JSON.stringify(page);
+      }
+
+      return JSON.stringify({ error: `Unknown tool "${toolName}"` });
+    } catch (err) {
+      return JSON.stringify({ error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   async generatePlan(
@@ -259,7 +270,7 @@ export class DirectorAgent {
       '1. Every referenced assetId and shotId MUST come from the indexed media inventory.',
       '2. For modes "hype_reel", "gear_showcase", or "event_recap", you may populate `blocks` (using blockType: "hero_intro" | "beat_montage" | "gear_callout" | "stat_story_card" | "team_spotlight" | "outro_cta") and set `tracks: []` so the deterministic Plan Compiler builds frame-accurate tracks.',
       '3. For mode "custom_creative" (or whenever custom multi-layer animations are needed), populate `tracks` directly with trackType ("video_or_photo" | "overlay_graphic" | "typography" | "audio") and items using payload.kind ("video_clip" | "photo_motion" | "kinetic_text" | "graphic_badge" | "audio_cue") plus keyframes.',
-      '4. Never use video_clip on an image asset (use photo_motion for images). Ensure trimEndSec <= assetDurationSec.',
+      '4. Never use video_clip on an image asset (use photo_motion for images) or photo_motion on a video asset (use video_clip for videos). Ensure trimStartSec < trimEndSec <= assetDurationSec.',
     ].join('\n');
 
     const inventory = this.buildMediaInventorySummary(request.scanRoot);
@@ -273,8 +284,10 @@ export class DirectorAgent {
 
     const collectedCitations: Citation[] = [];
     let candidatePlan: unknown = null;
+    const maxSteps = 5;
 
-    for (let step = 0; step < 5; step += 1) {
+    for (let step = 0; step < maxSteps; step += 1) {
+      const isLastStep = step === maxSteps - 1;
       onStep?.({ phase: 'thinking', detail: `Director reasoning step ${step + 1}` });
       const rawReply = await this.completeMessages(messages);
       messages.push({ role: 'assistant', content: rawReply });
@@ -297,7 +310,9 @@ export class DirectorAgent {
         });
         messages.push({
           role: 'user',
-          content: `Tool result for ${envelope.tool}:\n${toolResult}\nContinue researching or emit {"finalPlan": ...}.`,
+          content: isLastStep
+            ? `Tool result for ${envelope.tool}:\n${toolResult}\nTool budget reached. Emit {"finalPlan": {...}} now using the shots already available.`
+            : `Tool result for ${envelope.tool}:\n${toolResult}\nContinue researching or emit {"finalPlan": ...}.`,
         });
         continue;
       }
@@ -307,19 +322,26 @@ export class DirectorAgent {
         break;
       }
 
-      // Ask model to emit valid JSON envelope
-      messages.push({
-        role: 'user',
-        content: 'Reply ONLY with valid JSON: either {"tool": "...", "args": {...}} or {"finalPlan": {...}}.',
-      });
+      // Ask model to emit valid JSON envelope unless we just hit the tool budget
+      if (!isLastStep) {
+        messages.push({
+          role: 'user',
+          content:
+            'Reply ONLY with valid JSON: either {"tool": "...", "args": {...}} or {"finalPlan": {...}}.',
+        });
+      }
     }
 
     if (!candidatePlan) {
-      messages.push({
-        role: 'user',
-        content: 'Tool budget reached. Emit {"finalPlan": {...}} now using the shots already available.',
-      });
+      if (messages[messages.length - 1]?.role !== 'user') {
+        messages.push({
+          role: 'user',
+          content:
+            'Tool budget reached. Emit {"finalPlan": {...}} now using the shots already available.',
+        });
+      }
       const forced = await this.completeMessages(messages);
+      messages.push({ role: 'assistant', content: forced });
       const parsedForced = parseReActEnvelope(forced);
       if (parsedForced?.kind === 'final') {
         candidatePlan = parsedForced.data;

@@ -405,6 +405,18 @@ export function validateAndNormalizeTimelinePlan(
               errors.push(`video_clip item "${item.id}" references unknown shotId "${payload.shotId}"`);
               break;
             }
+            if (shotEntry.asset.id !== payload.assetId) {
+              errors.push(
+                `video_clip item "${item.id}" shotId "${payload.shotId}" belongs to asset "${shotEntry.asset.id}", not "${payload.assetId}"`
+              );
+              break;
+            }
+          }
+          if (payload.trimEndSec <= payload.trimStartSec) {
+            errors.push(
+              `video_clip "${item.id}" trimEndSec (${payload.trimEndSec}s) must be greater than trimStartSec (${payload.trimStartSec}s)`
+            );
+            break;
           }
           if (payload.trimStartSec >= asset.durationSec) {
             errors.push(
@@ -433,8 +445,24 @@ export function validateAndNormalizeTimelinePlan(
             errors.push(`photo_motion item "${item.id}" references unknown assetId "${payload.assetId}"`);
             break;
           }
-          if (payload.shotId && !store.getShotById(payload.shotId)) {
-            errors.push(`photo_motion item "${item.id}" references unknown shotId "${payload.shotId}"`);
+          if (asset.kind !== 'image') {
+            errors.push(
+              `photo_motion item "${item.id}" references video asset "${payload.assetId}" (use video_clip instead)`
+            );
+            break;
+          }
+          if (payload.shotId) {
+            const shotEntry = store.getShotById(payload.shotId);
+            if (!shotEntry) {
+              errors.push(`photo_motion item "${item.id}" references unknown shotId "${payload.shotId}"`);
+              break;
+            }
+            if (shotEntry.asset.id !== payload.assetId) {
+              errors.push(
+                `photo_motion item "${item.id}" shotId "${payload.shotId}" belongs to asset "${shotEntry.asset.id}", not "${payload.assetId}"`
+              );
+              break;
+            }
           }
           break;
         }
